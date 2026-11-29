@@ -1402,6 +1402,7 @@ impl<B: VpnBackend> Engine<B> {
                     });
                     let mut changed = None;
                     let mut was = PeerState::Pending;
+                    let mut stalled = false;
                     {
                         let mut l = self.live();
                         l.stats = Some(Stats {
@@ -1433,6 +1434,7 @@ impl<B: VpnBackend> Engine<B> {
                             self.log(Level::Info, "Server responded; tunnel confirmed")
                         }
                         Some(PeerState::NoResponse) if was == PeerState::Confirmed => {
+                            stalled = true;
                             self.record_server(id, |server| server.last_failure_ms = Some(now));
                             self.log(
                                 Level::Warn,
@@ -1454,6 +1456,13 @@ impl<B: VpnBackend> Engine<B> {
                         });
                     }
                     self.publish();
+                    // The tunnel is up but the server went silent: fail over now
+                    // instead of waiting for the user to switch by hand.
+                    if stalled && self.settings().auto_reconnect {
+                        drop(observation);
+                        self.reconnect_loop(id, stop, true).await;
+                        return;
+                    }
                     drop(observation);
                     tokio::select! {
                         biased;
@@ -1464,7 +1473,7 @@ impl<B: VpnBackend> Engine<B> {
                 Ok(_) => {
                     self.log(Level::Warn, "Tunnel went down unexpectedly");
                     drop(observation);
-                    self.reconnect_loop(id, stop).await;
+                    self.reconnect_loop(id, stop, false).await;
                     return;
                 }
                 Err(e) => {
@@ -1725,7 +1734,15 @@ impl<B: VpnBackend> Engine<B> {
         }
     }
 
-    async fn reconnect_loop(self: Arc<Self>, id: ProfileId, stop: CancellationToken) {
+    /// `stalled`: the tunnel is still up but the server stopped answering. Then
+    /// backups in the same country are tried first, since retrying that server
+    /// is pointless.
+    async fn reconnect_loop(
+        self: Arc<Self>,
+        id: ProfileId,
+        stop: CancellationToken,
+        stalled: bool,
+    ) {
         let guard = self.op_lock.lock().await;
         if stop.is_cancelled() {
             return;
@@ -1745,6 +1762,52 @@ impl<B: VpnBackend> Engine<B> {
         let policy = RetryPolicy::new(settings.reconnect_max_attempts);
         let mut attempt = 1;
         let mut fallback_tried = false;
+        if stalled {
+            fallback_tried = settings.auto_switch_server;
+            let _g = self.op_lock.lock().await;
+            if stop.is_cancelled() {
+                return;
+            }
+            self.log(
+                Level::Warn,
+                "The server stopped answering; switching to a backup server",
+            );
+            // Shows the "VPN connection lost. Reconnecting." notification.
+            self.set_state(ConnectionState::Reconnecting {
+                profile: id,
+                attempt: 1,
+                next_retry_ms: now_ms(),
+            });
+            let outcome = if settings.auto_switch_server {
+                self.try_fallback(id, &cancel).await
+            } else {
+                Ok(None)
+            };
+            match outcome {
+                Ok(Some(_)) => return,
+                Err(CoreError::Cancelled) => {
+                    if self.teardown(id).await.is_ok() {
+                        let _ = self.end_block().await;
+                        self.live().session = None;
+                    }
+                    return;
+                }
+                Err(e) => self.log(Level::Warn, format!("Backup servers unavailable: {e}")),
+                Ok(None) => {}
+            }
+            // No backup connected: the stalled tunnel is still up, so take it
+            // down before the normal retry loop reconnects. `teardown` is not
+            // used here because it cancels this loop's stop token. The kill
+            // switch block stays in place.
+            if let Err(e) = self.backend.deactivate(id).await {
+                self.log(Level::Error, format!("Reconnect cleanup failed: {e}"));
+                self.set_state(ConnectionState::Uncertain {
+                    profile: Some(id),
+                    reason: format!("could not stop the stalled tunnel: {e}; retry Disconnect"),
+                });
+                return;
+            }
+        }
         while let Some(delay) = policy.delay(attempt) {
             let scheduling = self.op_lock.lock().await;
             if stop.is_cancelled() {
