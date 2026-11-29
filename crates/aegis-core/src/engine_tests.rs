@@ -27,8 +27,12 @@ async fn wait_for(e: &Engine<MockBackend>, what: &str, pred: impl Fn(&Connection
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!(
-        "timed out waiting for {what}; state = {:?}",
-        e.snapshot().state
+        "timed out waiting for {what}; state = {:?}; events = {:?}",
+        e.snapshot().state,
+        e.events()
+            .iter()
+            .map(|l| l.message.clone())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -1365,21 +1369,13 @@ async fn a_server_that_stops_answering_is_reported_and_recovers() {
 
     // Now the client keeps sending and nothing returns.
     e.backend().client_sends(5_000);
-    wait_for(&e, "no response", |s| {
-        matches!(
-            s,
-            ConnectionState::Connected {
-                peer: PeerState::NoResponse,
-                ..
-            }
-        )
+    // A silent server is failed over automatically, not left for the user.
+    wait_for(&e, "reconnect after silence", |s| {
+        matches!(s, ConnectionState::Reconnecting { .. })
     })
     .await;
     assert!(logged(&e, "stopped answering"));
-    assert!(
-        is_connected(&e.snapshot().state),
-        "the tunnel itself is kept"
-    );
+    assert!(logged(&e, "switching to a backup server"));
 
     e.backend().peer_sends(1_000);
     wait_for(&e, "confirmed again", |s| {
