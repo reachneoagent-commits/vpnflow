@@ -1,79 +1,204 @@
 name: Upstream prepare
 
-# Run by hand (or from the launcher's Maintainer settings) after reading the "upstream-update"
-# issue. It merges upstream on a new branch, re-applies the branding, checks it, and opens a pull
-# request. CI runs on that pull request. Nothing reaches users until a person merges it (with a
-# merge commit, never a squash) and publishes a release.
+# Weekly, or by hand / from the launcher's Maintainer settings. Merges upstream, has Claude fix
+# what conflicts, builds and tests it, merges the pull request and publishes a release.
+# A failed merge, build or test stops before main is touched.
 #
-# Pushing upstream's history needs a token that may touch workflow files, which the built-in token
-# may not, so set the UPSTREAM_PUSH_TOKEN secret: a fine-grained token for this repository with
-# Contents, Pull requests and Workflows read/write. A pull request opened with it also starts CI.
+# Secrets (set by the repo owner):
+#   UPSTREAM_PUSH_TOKEN      fine-grained token: Contents, Pull requests, Workflows read/write
+#   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`; without it, conflicts stop the run
+#
+# Upstream code is built and read by the AI in the "build" job, which has no write access.
+# The "ship" job runs on a fresh machine and holds the push token.
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "17 9 * * 1"
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 concurrency:
   group: upstream
   cancel-in-progress: false
 
-# The merge adds a git remote named "upstream", and gh prefers it over origin. Pin gh to this
-# repository so issues and pull requests never go to the upstream project.
-env:
-  GH_REPO: ${{ github.repository }}
-
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      runner: ${{ steps.c.outputs.runner }}
     steps:
-      - name: Needs the push token
+      - uses: actions/checkout@v7.0.1
+      - id: c
+        run: echo "runner=$(jq -r '.runner // "ubuntu-24.04"' rebrand/upstream.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.runner }}
+    timeout-minutes: 350
+    outputs:
+      branch: ${{ steps.done.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge upstream and rebrand
+        id: prep
         env:
-          HAS_TOKEN: ${{ secrets.UPSTREAM_PUSH_TOKEN != '' }}
+          GH_TOKEN: ${{ github.token }}
+          HAS_AI: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
         run: |
-          if [ "$HAS_TOKEN" != "true" ]; then
-            echo "::error::Set the UPSTREAM_PUSH_TOKEN secret first (see the comment at the top of this workflow)."
-            exit 1
+          git config user.name "flowapps-upstream-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          KEEP=""
+          if [ "$HAS_AI" = "true" ]; then KEEP="--keep"; fi
+          python3 rebrand/upstream.py prepare $KEEP --body "$RUNNER_TEMP/pr.md" --github-output
+      - name: Resolve conflicts
+        if: steps.prep.outputs.needs_ai == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude -p "$(cat rebrand/resolve.md)" --max-turns 400 --allowedTools \
+            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rm:*),Bash(git mv:*),Bash(git checkout:*),Bash(python3 rebrand/apply.py:*)"
+          python3 rebrand/upstream.py finish --body "$RUNNER_TEMP/pr.md"
+      - name: Build and test
+        if: steps.prep.outputs.branch != ''
+        shell: bash
+        run: |
+          if bash -o pipefail -c "$(jq -r .verify rebrand/upstream.json)" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "BROKEN=false" >> "$GITHUB_ENV"
+          else
+            echo "BROKEN=true" >> "$GITHUB_ENV"
           fi
+      - name: Fix what the build found (1)
+        if: env.BROKEN == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "::error::The build failed and there is no AI token."; exit 1; fi
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code
+          grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
+          claude -p "$(cat rebrand/resolve.md)
+          The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." --max-turns 200 --allowedTools \
+            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(python3 rebrand/apply.py:*)"
+          python3 rebrand/apply.py --check
+          git add -A
+          git diff --cached --quiet || git commit -m "fix: build after upstream merge"
+      - name: Build and test after fix 1
+        if: env.BROKEN == 'true'
+        shell: bash
+        run: |
+          if bash -o pipefail -c "$(jq -r .verify rebrand/upstream.json)" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "BROKEN=false" >> "$GITHUB_ENV"
+          else
+            echo "BROKEN=true" >> "$GITHUB_ENV"
+          fi
+      - name: Fix what the build found (2)
+        if: env.BROKEN == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "::error::The build failed and there is no AI token."; exit 1; fi
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code
+          grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
+          claude -p "$(cat rebrand/resolve.md)
+          The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." --max-turns 200 --allowedTools \
+            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(python3 rebrand/apply.py:*)"
+          python3 rebrand/apply.py --check
+          git add -A
+          git diff --cached --quiet || git commit -m "fix: build after upstream merge"
+      - name: Build and test after fix 2
+        if: env.BROKEN == 'true'
+        shell: bash
+        run: |
+          if bash -o pipefail -c "$(jq -r .verify rebrand/upstream.json)" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "BROKEN=false" >> "$GITHUB_ENV"
+          else
+            echo "BROKEN=true" >> "$GITHUB_ENV"
+          fi
+      - name: Fix what the build found (3)
+        if: env.BROKEN == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "::error::The build failed and there is no AI token."; exit 1; fi
+          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code
+          grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
+          claude -p "$(cat rebrand/resolve.md)
+          The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." --max-turns 200 --allowedTools \
+            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(python3 rebrand/apply.py:*)"
+          python3 rebrand/apply.py --check
+          git add -A
+          git diff --cached --quiet || git commit -m "fix: build after upstream merge"
+      - name: Build and test after fix 3
+        if: env.BROKEN == 'true'
+        shell: bash
+        run: |
+          if bash -o pipefail -c "$(jq -r .verify rebrand/upstream.json)" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "BROKEN=false" >> "$GITHUB_ENV"
+          else
+            echo "BROKEN=true" >> "$GITHUB_ENV"
+          fi
+      - name: Stop if it is still broken
+        if: env.BROKEN == 'true'
+        run: |
+          echo "::error::Still failing after three fix attempts. The work is saved in this run's \"sync\" artifact."
+          exit 1
+      - name: Pack the branch
+        id: done
+        if: ${{ !cancelled() && steps.prep.outputs.branch != '' }}
+        env:
+          BRANCH: ${{ steps.prep.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          git diff --quiet || git commit -qam "chore: update lock files after upstream merge"
+          git bundle create sync.bundle "origin/$BASE..$BRANCH"
+          cp "$RUNNER_TEMP/pr.md" pr.md
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.prep.outputs.branch != '' }}
+        with:
+          name: sync
+          path: |
+            sync.bundle
+            pr.md
+
+  ship:
+    needs: build
+    if: needs.build.outputs.branch != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           token: ${{ secrets.UPSTREAM_PUSH_TOKEN }}
-      - name: Merge upstream on a new branch and rebrand
-        id: prep
+      - uses: actions/download-artifact@v4
+        with:
+          name: sync
+          path: ${{ runner.temp }}/sync
+      - name: Pull request, merge, release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_PUSH_TOKEN }}
+          DISPATCH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.build.outputs.branch }}
+          BASE: ${{ github.event.repository.default_branch }}
         run: |
           git config user.name "flowapps-upstream-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          python3 rebrand/upstream.py prepare --body pr.md --github-output 2>&1 | tee prepare.log
-          exit "${PIPESTATUS[0]}"
-      - name: Push and open the pull request
-        if: steps.prep.outputs.branch != ''
-        env:
-          GH_TOKEN: ${{ secrets.UPSTREAM_PUSH_TOKEN }}
-          BRANCH: ${{ steps.prep.outputs.branch }}
-          TITLE: ${{ steps.prep.outputs.title }}
-          BASE: ${{ github.event.repository.default_branch }}
-        run: |
+          git fetch "$RUNNER_TEMP/sync/sync.bundle" "$BRANCH:$BRANCH"
+          if ! git diff --quiet "origin/$BASE" "$BRANCH" -- .github; then
+            echo "::error::The update changes .github/. Not shipping it."; exit 1
+          fi
           git push origin "$BRANCH"
-          URL="$(gh pr create --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file pr.md)"
+          URL="$(gh pr create --base "$BASE" --head "$BRANCH" --title "Merge upstream ($(date +%F))" --body-file "$RUNNER_TEMP/sync/pr.md")"
           echo "Pull request: $URL" | tee -a "$GITHUB_STEP_SUMMARY"
-          ISSUE="$(gh issue list --label upstream-update --state open --json number --jq '.[0].number')"
-          if [ -n "$ISSUE" ]; then gh issue comment "$ISSUE" --body "Prepared for review: $URL"; fi
-      - name: Report a stop
-        if: failure()
-        run: |
-          {
-            echo "## Upstream prepare stopped"
-            echo
-            echo "Nothing was pushed. The merge needs a person: follow docs/UPSTREAM.md."
-            echo
-            echo '```'
-            tail -60 prepare.log 2>/dev/null || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          gh pr merge "$URL" --merge --delete-branch
+          git checkout -q "$BASE"
+          git pull -q --ff-only
+          if [ -f rebrand/release.sh ]; then bash rebrand/release.sh; else echo "::notice::Merged. This app is released by hand."; fi
