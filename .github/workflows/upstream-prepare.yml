@@ -1,11 +1,11 @@
 name: Upstream prepare
 
 # Weekly, or by hand / from the launcher's Maintainer settings. Merges upstream, has Claude fix
-# what conflicts, builds and tests it, merges the pull request and publishes a release.
+# what conflicts, builds and tests it, merges it into main and publishes a release.
 # A failed merge, build or test stops before main is touched.
 #
 # Secrets (set by the repo owner):
-#   UPSTREAM_PUSH_TOKEN      fine-grained token: Contents, Pull requests, Workflows read/write
+#   UPSTREAM_PUSH_TOKEN      fine-grained token: Contents and Workflows read/write
 #   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`; without it, conflicts stop the run
 #
 # Upstream code is built and read by the AI in the "build" job, which has no write access.
@@ -182,7 +182,7 @@ jobs:
         with:
           name: sync
           path: ${{ runner.temp }}/sync
-      - name: Pull request, merge, release
+      - name: Merge and release
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PUSH_TOKEN }}
           DISPATCH_TOKEN: ${{ github.token }}
@@ -192,14 +192,12 @@ jobs:
           git config user.name "flowapps-upstream-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch "$RUNNER_TEMP/sync/sync.bundle" "$BRANCH:$BRANCH"
-          if ! git diff --quiet "origin/$BASE" "$BRANCH" -- .github; then
+          if ! git diff --quiet "origin/$BASE...$BRANCH" -- .github; then
             echo "::error::The update changes .github/. Not shipping it."; exit 1
           fi
-          HEAD_REF="auto-sync/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          git push origin "$BRANCH:refs/heads/$HEAD_REF"
-          URL="$(gh pr create --base "$BASE" --head "$HEAD_REF" --title "Merge upstream ($(date +%F))" --body-file "$RUNNER_TEMP/sync/pr.md")"
-          echo "Pull request: $URL" | tee -a "$GITHUB_STEP_SUMMARY"
-          gh pr merge "$URL" --merge --delete-branch
           git checkout -q "$BASE"
           git pull -q --ff-only
+          git merge -q --no-ff -m "Merge upstream ($(date +%F))" "$BRANCH"
+          git push origin "$BASE"
+          echo "Merged into $BASE: $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ -f rebrand/release.sh ]; then bash rebrand/release.sh; else echo "::notice::Merged. This app is released by hand."; fi
