@@ -37,9 +37,9 @@ Download the installer for your system (latest version, 0.1.19).
 
 | Platform                          | Installer |
 | --------------------------------- | --------- |
-| macOS Apple Silicon (M1 or newer) | [DMG](https://github.com/reachneoagent-commits/vpnflow/releases/download/v0.1.19/VPNFlow_0.1.19_aarch64.dmg) |
-| macOS Intel                       | [DMG](https://github.com/reachneoagent-commits/vpnflow/releases/download/v0.1.19/VPNFlow_0.1.19_x64.dmg) |
-| Windows x64                       | [Installer](https://github.com/reachneoagent-commits/vpnflow/releases/download/v0.1.19/VPNFlow_0.1.19_x64_en-US.msi) (preview, cannot connect yet) |
+| macOS Apple Silicon (M1 or newer) | [DMG](https://github.com/reachneoagent-commits/vpnflow/releases/download/v0.1.20/VPNFlow_0.1.20_aarch64.dmg) |
+| macOS Intel                       | [DMG](https://github.com/reachneoagent-commits/vpnflow/releases/download/v0.1.20/VPNFlow_0.1.20_x64.dmg) |
+| Windows x64                       | [Installer](https://github.com/reachneoagent-commits/vpnflow/releases/download/v0.1.20/VPNFlow_0.1.20_x64_en-US.msi) (preview, cannot connect yet) |
 | Android phone, Google TV, Fire TV | [APK](https://github.com/reachneoagent-commits/vpnflow/releases/download/android-preview-1/vpnflow-android-aarch64.apk) (untested preview; [how to install](#android-google-tv-and-fire-tv)) |
 | Linux                             | [Build from source](#build-it-yourself) |
 
