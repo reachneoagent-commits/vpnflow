@@ -227,16 +227,46 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     start = git("rev-parse", "--abbrev-ref", "HEAD")
     git("checkout", "-q", "-b", branch)
     conflicts, workflows, resolved = merge(st["ref"], cfg, ROOT)
+    branded, log = rebrand(ROOT) if resolved else (None, "")
+    if args.keep and not (resolved and branded):
+        # Leave the merge where it is for the AI step; `finish` checks and commits it.
+        state_file().write_text(json.dumps(
+            {"st": st, "conflicts": conflicts, "workflows": workflows, "branch": branch}), encoding="utf-8")
+        print(describe(st, conflicts, workflows, resolved, cfg, branded, log))
+        to_github(branch=branch, needs_ai="true")
+        return
     if not resolved:
         print(describe(st, conflicts, workflows, resolved, cfg, None, ""))
         git("merge", "--abort", check=False)
         git("checkout", "-q", start)
         git("branch", "-q", "-D", branch)
         sys.exit("Stopped: conflicts need a person (docs/UPSTREAM.md). Nothing was changed.")
-    branded, log = rebrand(ROOT)
     if not branded:
         print(log)
         sys.exit(f"Stopped: the rebrand needs attention. The merge is left uncommitted on {branch}.")
+    commit(args, cfg, st, branch, conflicts, workflows)
+
+
+def state_file() -> Path:
+    return Path(git("rev-parse", "--absolute-git-dir")) / "upstream-state.json"
+
+
+def cmd_finish(args: argparse.Namespace) -> None:
+    """After conflicts were resolved by the AI step (or by hand): check, rebrand and commit."""
+    saved = json.loads(state_file().read_text(encoding="utf-8"))
+    git("add", "-A")
+    marked = git("grep", "--cached", "-n", "-E", "^(<<<<<<<|>>>>>>>) ", check=False)
+    if marked:
+        sys.exit(f"Stopped: conflict markers are left:\n{marked}")
+    branded, log = rebrand(ROOT)
+    if not branded:
+        print(log)
+        sys.exit("Stopped: the rebrand still needs attention.")
+    commit(args, load(), saved["st"], saved["branch"], saved["conflicts"], saved["workflows"])
+
+
+def commit(args: argparse.Namespace, cfg: dict, st: dict, branch: str, conflicts: list[str],
+           workflows: list[str]) -> None:
     if "tag" in cfg and cfg.get("follows", "tag") == "tag":
         cfg["tag"] = st["theirs"]
     else:
@@ -247,7 +277,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     git("commit", "-q", "-m",
         f"chore: merge upstream {st['repo']} {st['theirs']}\n\n"
         f"{st['new_commits']} upstream commit(s). Prepared by rebrand/upstream.py.")
-    body = describe(st, conflicts, workflows, resolved, cfg, branded, "")
+    body = describe(st, conflicts, workflows, True, cfg, True, "")
     body += ("\n## Before merging\n- [ ] CI passes (failures that also fail on main don't count)\n"
              "- [ ] Run the app and check the name, icons and About\n"
              "- [ ] Merge with a **merge commit**, never squash, so the next merge finds its base\n")
@@ -272,7 +302,12 @@ def main() -> None:
     pr.add_argument("--body", required=True)
     pr.add_argument("--branch")
     pr.add_argument("--github-output", action="store_true")
+    pr.add_argument("--keep", action="store_true", help="leave a merge that needs help in place")
     pr.set_defaults(func=cmd_prepare)
+    f = sub.add_parser("finish")
+    f.add_argument("--body", required=True)
+    f.add_argument("--github-output", action="store_true")
+    f.set_defaults(func=cmd_finish)
     args = p.parse_args()
     args.func(args)
 

@@ -4,5 +4,7 @@
   "branch": "main",
   "commit": "44c31b9c1b6b09ac0e738813e05519381e73f49d",
   "date": "2026-11-27",
-  "conflicts": "stop"
+  "conflicts": "stop",
+  "runner": "ubuntu-24.04",
+  "verify": "sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev && npm i -g pnpm@12 && (cd apps/desktop && pnpm install && pnpm lint && pnpm typecheck && pnpm test && pnpm build) && cargo test --workspace --no-fail-fast"
 }
