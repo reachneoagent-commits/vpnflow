@@ -14,7 +14,7 @@ name: Upstream prepare
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 9 * * 1"
+    - cron: "17 14 * * 2"
 
 permissions:
   contents: read
