@@ -17,7 +17,7 @@ use it only for thin rebrand forks. With "stop", prepare refuses and lists the c
 person merges by hand (docs/UPSTREAM.md). Either way:
 
 - files marked `merge=ours` in .gitattributes keep our version;
-- `.github/workflows/` always keeps ours, and the pull request lists what upstream changed there;
+- `.github/` always keeps ours, and the pull request lists what upstream changed there;
 - nothing is pushed: the "Upstream prepare" workflow pushes the branch and opens the pull request.
 
 `--github-output` also writes the results to $GITHUB_OUTPUT for the workflows.
@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "rebrand" / "upstream.json"
-WORKFLOWS = ".github/workflows/"
+WORKFLOWS = ".github/"
 LIST_LIMIT = 40
 
 
