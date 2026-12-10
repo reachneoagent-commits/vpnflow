@@ -62,7 +62,7 @@ jobs:
         run: |
           npm install -g @anthropic-ai/claude-code
           claude -p "$(cat rebrand/resolve.md)" --max-turns 400 --allowedTools \
-            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rm:*),Bash(git mv:*),Bash(git checkout:*),Bash(python3 rebrand/apply.py:*)"
+            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git add:*),Bash(git rm:*),Bash(git mv:*),Bash(git checkout:*),Bash(python3 rebrand/apply.py:*)"
           python3 rebrand/upstream.py finish --body "$RUNNER_TEMP/pr.md"
       - name: Build and test
         if: steps.prep.outputs.branch != ''
