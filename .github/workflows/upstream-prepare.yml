@@ -195,8 +195,9 @@ jobs:
           if ! git diff --quiet "origin/$BASE" "$BRANCH" -- .github; then
             echo "::error::The update changes .github/. Not shipping it."; exit 1
           fi
-          git push origin "$BRANCH"
-          URL="$(gh pr create --base "$BASE" --head "$BRANCH" --title "Merge upstream ($(date +%F))" --body-file "$RUNNER_TEMP/sync/pr.md")"
+          HEAD_REF="auto-sync/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git push origin "$BRANCH:refs/heads/$HEAD_REF"
+          URL="$(gh pr create --base "$BASE" --head "$HEAD_REF" --title "Merge upstream ($(date +%F))" --body-file "$RUNNER_TEMP/sync/pr.md")"
           echo "Pull request: $URL" | tee -a "$GITHUB_STEP_SUMMARY"
           gh pr merge "$URL" --merge --delete-branch
           git checkout -q "$BASE"
