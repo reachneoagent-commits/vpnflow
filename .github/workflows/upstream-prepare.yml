@@ -44,6 +44,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Read the one-time skips
+        run: |
+          echo "SKIP_ARGS=$(jq -r '[.skip[]? | select(test("^[A-Za-z0-9_:]+$")) | "--skip " + .] | join(" ")' rebrand/upstream.json)" >> "$GITHUB_ENV"
       - name: Merge upstream and rebrand
         id: prep
         env:
@@ -142,6 +145,14 @@ jobs:
           else
             echo "BROKEN=true" >> "$GITHUB_ENV"
           fi
+      - name: Write the failure report
+        if: env.BROKEN == 'true'
+        run: python3 rebrand/upstream.py failure --log "$RUNNER_TEMP/build.log" --out "$RUNNER_TEMP/failure.md" --run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        if: env.BROKEN == 'true'
+        with:
+          name: failure
+          path: ${{ runner.temp }}/failure.md
       - name: Stop if it is still broken
         if: env.BROKEN == 'true'
         run: |
@@ -166,6 +177,30 @@ jobs:
             sync.bundle
             pr.md
 
+  report:
+    needs: build
+    if: ${{ always() && needs.build.result == 'failure' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: failure
+          path: ${{ runner.temp }}/failure
+      - name: Tell the launcher why
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          F="$RUNNER_TEMP/failure/failure.md"
+          [ -f "$F" ] || exit 0
+          gh label create upstream-failure --repo "$GITHUB_REPOSITORY" --color B60205 --description "Why the last upstream update did not ship" 2>/dev/null || true
+          N=$(gh issue list --repo "$GITHUB_REPOSITORY" --label upstream-failure --state open --json number -q '.[0].number')
+          if [ -n "$N" ]; then gh issue edit "$N" --repo "$GITHUB_REPOSITORY" --body-file "$F"
+          else gh issue create --repo "$GITHUB_REPOSITORY" --label upstream-failure --title "Upstream update stopped" --body-file "$F"; fi
+
   ship:
     needs: build
     if: needs.build.outputs.branch != ''
@@ -173,6 +208,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+      issues: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -201,3 +237,10 @@ jobs:
           git push origin "$BASE"
           echo "Merged into $BASE: $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ -f rebrand/release.sh ]; then bash rebrand/release.sh; else echo "::notice::Merged. This app is released by hand."; fi
+      - name: Clear the failure notice
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --label upstream-failure --state open --json number -q '.[].number'); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Shipped."
+          done

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -272,6 +273,7 @@ def commit(args: argparse.Namespace, cfg: dict, st: dict, branch: str, conflicts
     else:
         cfg["commit"] = git("rev-parse", st["ref"])
         cfg["date"] = datetime.date.today().isoformat()
+    cfg.pop("skip", None)  # a skip lasts for one update
     CONFIG.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     git("add", "-A")
     git("commit", "-q", "-m",
@@ -287,6 +289,48 @@ def commit(args: argparse.Namespace, cfg: dict, st: dict, branch: str, conflicts
               title=f"Merge upstream {st['repo']} {st['theirs']}")
 
 
+TEST_NAME = re.compile(r"^[A-Za-z0-9_:]+$")
+
+
+def cmd_failure(args: argparse.Namespace) -> None:
+    """Say why an update stopped, from the build log, in words the launcher can show. The last
+    line is a marker the launcher reads: which tests failed, so it can offer to skip them once."""
+    log = Path(args.log).read_text(encoding="utf-8", errors="replace")
+    tests: dict[str, str] = {}
+    for m in re.finditer(r"^---- (\S+) stdout ----$", log, re.M):
+        name = m.group(1)
+        if name in tests or not TEST_NAME.match(name):
+            continue
+        block = log[m.end():].split("\n---- ", 1)[0].split("\nfailures:", 1)[0]
+        lines = [ln.strip() for ln in block.splitlines()]
+        why = ""
+        for i, ln in enumerate(lines):
+            if "panicked at" in ln:
+                why = next((x for x in lines[i + 1:i + 4] if x and not x.startswith("note:")), "")
+                break
+        tests[name] = why[:160]
+    built = not re.search(r"^error(\[E\d+\])?: (?!test failed|could not compile|\d+ targets? failed)", log, re.M) and \
+        not re.search(r"^error: could not compile", log, re.M)
+    out = []
+    if tests:
+        out.append(f"{len(tests)} test{'s' if len(tests) != 1 else ''} failed after the update was merged:")
+        for name, why in list(tests.items())[:10]:
+            out.append(f"- `{name}`" + (f": {why}" if why else ""))
+        if len(tests) > 10:
+            out.append(f"- and {len(tests) - 10} more")
+    elif not built:
+        errs = [m.group(0)[:200] for m in re.finditer(r"^error(\[E\d+\])?: .*$", log, re.M)][:3]
+        out.append("The code didn't build after the update was merged:")
+        out += [f"- {e}" for e in errs]
+    else:
+        out.append("The checks failed after the update was merged. See the run for the log.")
+    if args.run:
+        out.append(f"\nRun: {args.run}")
+    out.append("\n<!--flowapps-failure " + json.dumps({"tests": list(tests), "built": built}) + "-->")
+    Path(args.out).write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("\n".join(out))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -294,6 +338,11 @@ def main() -> None:
     s.add_argument("--json", action="store_true")
     s.add_argument("--github-output", action="store_true")
     s.set_defaults(func=cmd_status)
+    f = sub.add_parser("failure")
+    f.add_argument("--log", required=True)
+    f.add_argument("--out", required=True)
+    f.add_argument("--run", default="")
+    f.set_defaults(func=cmd_failure)
     r = sub.add_parser("report")
     r.add_argument("--out", required=True)
     r.add_argument("--github-output", action="store_true")
