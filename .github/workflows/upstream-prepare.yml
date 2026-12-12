@@ -13,6 +13,12 @@ name: Upstream prepare
 
 on:
   workflow_dispatch:
+    inputs:
+      fixer:
+        description: Which AI fixes conflicts and failures
+        type: choice
+        options: [nvidia, claude]
+        default: nvidia
   schedule:
     - cron: "17 14 * * 2"
 
@@ -28,10 +34,15 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       runner: ${{ steps.c.outputs.runner }}
+      fixer: ${{ steps.f.outputs.fixer }}
     steps:
       - uses: actions/checkout@v7.0.1
       - id: c
         run: echo "runner=$(jq -r '.runner // "ubuntu-24.04"' rebrand/upstream.json)" >> "$GITHUB_OUTPUT"
+      - id: f
+        env:
+          FIXER: ${{ inputs.fixer }}
+        run: echo "fixer=${FIXER:-nvidia}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -51,7 +62,7 @@ jobs:
         id: prep
         env:
           GH_TOKEN: ${{ github.token }}
-          HAS_AI: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          HAS_AI: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.NVIDIA_API_KEY != '' }}
         run: |
           git config user.name "flowapps-upstream-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -61,11 +72,12 @@ jobs:
       - name: Resolve conflicts
         if: steps.prep.outputs.needs_ai == 'true'
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FIXER: ${{ needs.plan.outputs.fixer }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_MODEL: ${{ vars.NIM_MODEL }}
         run: |
-          npm install -g @anthropic-ai/claude-code
-          claude -p "$(cat rebrand/resolve.md)" --max-turns 400 --allowedTools \
-            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git add:*),Bash(git rm:*),Bash(git mv:*),Bash(git checkout:*),Bash(python3 rebrand/apply.py:*)"
+          bash rebrand/fixer.sh "" 400
           python3 rebrand/upstream.py finish --body "$RUNNER_TEMP/pr.md"
       - name: Build and test
         if: steps.prep.outputs.branch != ''
@@ -79,17 +91,16 @@ jobs:
       - name: Fix what the build found (1)
         if: env.BROKEN == 'true'
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FIXER: ${{ needs.plan.outputs.fixer }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_MODEL: ${{ vars.NIM_MODEL }}
         run: |
-          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "::error::The build failed and there is no AI token."; exit 1; fi
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
-          claude -p "$(cat rebrand/resolve.md)
-          The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." --max-turns 200 --allowedTools \
-            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(python3 rebrand/apply.py:*)"
+          bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
           python3 rebrand/apply.py --check
           git add -A
-          git diff --cached --quiet || git commit -m "fix: build after upstream merge"
+          git diff --cached --quiet || git commit -m "fix: build after upstream merge ($FIXER)"
       - name: Build and test after fix 1
         if: env.BROKEN == 'true'
         shell: bash
@@ -102,17 +113,16 @@ jobs:
       - name: Fix what the build found (2)
         if: env.BROKEN == 'true'
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FIXER: ${{ needs.plan.outputs.fixer }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_MODEL: ${{ vars.NIM_MODEL }}
         run: |
-          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "::error::The build failed and there is no AI token."; exit 1; fi
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
-          claude -p "$(cat rebrand/resolve.md)
-          The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." --max-turns 200 --allowedTools \
-            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(python3 rebrand/apply.py:*)"
+          bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
           python3 rebrand/apply.py --check
           git add -A
-          git diff --cached --quiet || git commit -m "fix: build after upstream merge"
+          git diff --cached --quiet || git commit -m "fix: build after upstream merge ($FIXER)"
       - name: Build and test after fix 2
         if: env.BROKEN == 'true'
         shell: bash
@@ -125,17 +135,16 @@ jobs:
       - name: Fix what the build found (3)
         if: env.BROKEN == 'true'
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FIXER: ${{ needs.plan.outputs.fixer }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NIM_MODEL: ${{ vars.NIM_MODEL }}
         run: |
-          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "::error::The build failed and there is no AI token."; exit 1; fi
-          command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
-          claude -p "$(cat rebrand/resolve.md)
-          The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." --max-turns 200 --allowedTools \
-            "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(python3 rebrand/apply.py:*)"
+          bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
           python3 rebrand/apply.py --check
           git add -A
-          git diff --cached --quiet || git commit -m "fix: build after upstream merge"
+          git diff --cached --quiet || git commit -m "fix: build after upstream merge ($FIXER)"
       - name: Build and test after fix 3
         if: env.BROKEN == 'true'
         shell: bash
