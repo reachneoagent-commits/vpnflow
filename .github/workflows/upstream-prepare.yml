@@ -1,4 +1,5 @@
 name: Upstream prepare
+run-name: Upstream prepare (${{ inputs.fixer || 'nvidia' }})
 
 # Weekly, or by hand / from the launcher's Maintainer settings. Merges upstream, has Claude fix
 # what conflicts, builds and tests it, merges it into main and publishes a release.

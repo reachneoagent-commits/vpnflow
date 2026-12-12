@@ -105,10 +105,10 @@ def tool(name, a):
 
 def call(model, messages, key):
     body = json.dumps({"model": model, "messages": messages, "tools": TOOLS, "temperature": 0.2, "max_tokens": 8000}).encode()
-    for attempt in range(6):
+    for attempt in range(4):
         req = urllib.request.Request(API, body, {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=300) as r:
+            with urllib.request.urlopen(req, timeout=150) as r:
                 return json.load(r)["choices"][0]["message"]
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
@@ -121,6 +121,7 @@ def call(model, messages, key):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     key = os.environ.get("NVIDIA_API_KEY", "")
     if not key:
         print("::error::NVIDIA_API_KEY is not set")
