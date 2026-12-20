@@ -89,6 +89,17 @@ jobs:
           else
             echo "BROKEN=true" >> "$GITHUB_ENV"
           fi
+      - name: Set aside failures that upstream has too
+        id: upfail
+        if: env.BROKEN == 'true'
+        run: python3 -I rebrand/upstream_fails.py "$RUNNER_TEMP/build.log"
+      - name: Build and test without them
+        if: steps.upfail.outputs.found == 'true'
+        shell: bash
+        run: |
+          if bash -o pipefail -c "$(jq -r .verify rebrand/upstream.json)" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "BROKEN=false" >> "$GITHUB_ENV"
+          fi
       - name: Fix what the build found (1)
         if: env.BROKEN == 'true'
         env:
@@ -155,8 +166,23 @@ jobs:
           else
             echo "BROKEN=true" >> "$GITHUB_ENV"
           fi
+      - name: Check that no test was dropped to get this through
+        id: guard
+        if: env.BROKEN != 'true' && steps.prep.outputs.branch != ''
+        shell: bash
+        env:
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          git diff --quiet || git commit -qam "chore: update lock files after upstream merge"
+          git show "origin/$BASE:rebrand/guard.py" > "$RUNNER_TEMP/guard.py"
+          if ! python3 -I "$RUNNER_TEMP/guard.py" "origin/$BASE" HEAD | tee "$RUNNER_TEMP/guard.log"; then
+            { echo "The update built, but it was refused:"; echo; cat "$RUNNER_TEMP/guard.log"; echo
+              echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              echo; echo '<!--flowapps-failure {"tests": [], "built": true}-->'; } > "$RUNNER_TEMP/failure.md"
+            echo "BROKEN=true" >> "$GITHUB_ENV"
+          fi
       - name: Write the failure report
-        if: env.BROKEN == 'true'
+        if: env.BROKEN == 'true' && steps.guard.outcome != 'success'
         run: python3 rebrand/upstream.py failure --log "$RUNNER_TEMP/build.log" --out "$RUNNER_TEMP/failure.md" --run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@v4
         if: env.BROKEN == 'true'
@@ -241,6 +267,8 @@ jobs:
           if ! git diff --quiet "origin/$BASE...$BRANCH" -- .github; then
             echo "::error::The update changes .github/. Not shipping it."; exit 1
           fi
+          git show "origin/$BASE:rebrand/guard.py" > "$RUNNER_TEMP/guard.py"
+          python3 -I "$RUNNER_TEMP/guard.py" "origin/$BASE" "$BRANCH"
           git checkout -q "$BASE"
           git pull -q --ff-only
           git merge -q --no-ff -m "Merge upstream ($(date +%F))" "$BRANCH"
