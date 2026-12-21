@@ -45,7 +45,7 @@ def main(log_path):
     where = os.path.join(tempfile.mkdtemp(), "upstream")
     git("worktree", "add", "-q", "--detach", where, f"{merge}^2")
     env = dict(os.environ, SKIP_ARGS="--exact " + " ".join(ours),
-               CARGO_TARGET_DIR=os.path.abspath("target"))
+               CARGO_TARGET_DIR=os.path.join(where, "target"))  # own dir: shared one bakes this path into test binaries
     run = subprocess.run(["bash", "-o", "pipefail", "-c", verify], cwd=where, env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     theirs = failures(run.stdout)
