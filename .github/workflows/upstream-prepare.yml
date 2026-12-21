@@ -1,5 +1,5 @@
 name: Upstream prepare
-run-name: Upstream prepare (${{ inputs.fixer || 'nvidia' }})
+run-name: Upstream prepare (${{ inputs.fixer || 'nvidia' }}${{ inputs.models == 'default' && ', default models' || '' }})
 
 # Weekly, or by hand / from the launcher's Maintainer settings. Merges upstream, has Claude fix
 # what conflicts, builds and tests it, merges it into main and publishes a release.
@@ -20,6 +20,11 @@ on:
         type: choice
         options: [nvidia, claude]
         default: nvidia
+      models:
+        description: Which NVIDIA models (default = the built-in larger ones, ignoring NIM_MODEL)
+        type: choice
+        options: [configured, default]
+        default: configured
   schedule:
     - cron: "17 14 * * 2"
 
@@ -76,7 +81,7 @@ jobs:
           FIXER: ${{ needs.plan.outputs.fixer }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NIM_MODEL: ${{ vars.NIM_MODEL }}
+          NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
         run: |
           bash rebrand/fixer.sh "" 400
           python3 rebrand/upstream.py finish --body "$RUNNER_TEMP/pr.md"
@@ -106,7 +111,7 @@ jobs:
           FIXER: ${{ needs.plan.outputs.fixer }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NIM_MODEL: ${{ vars.NIM_MODEL }}
+          NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
         run: |
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
           bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
@@ -128,7 +133,7 @@ jobs:
           FIXER: ${{ needs.plan.outputs.fixer }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NIM_MODEL: ${{ vars.NIM_MODEL }}
+          NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
         run: |
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
           bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
@@ -150,7 +155,7 @@ jobs:
           FIXER: ${{ needs.plan.outputs.fixer }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NIM_MODEL: ${{ vars.NIM_MODEL }}
+          NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
         run: |
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
           bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
@@ -271,6 +276,9 @@ jobs:
           python3 -I "$RUNNER_TEMP/guard.py" "origin/$BASE" "$BRANCH"
           git checkout -q "$BASE"
           git pull -q --ff-only
+          if git merge-base --is-ancestor "$BRANCH^2" HEAD; then
+            echo "Upstream is already in $BASE (another run shipped it). Nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
           git merge -q --no-ff -m "Merge upstream ($(date +%F))" "$BRANCH"
           git push origin "$BASE"
           echo "Merged into $BASE: $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
