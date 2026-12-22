@@ -42,11 +42,11 @@ jobs:
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
           do_it() { if [ "$DRY" = "true" ]; then say "  (dry run) would: $*"; else "$@"; fi; }
           INFRA='not acquired|lost communication|received a shutdown|capacity constraints|runner.*(offline|unavailable)|hosted runner'
-          since=$(date -u -d '6 hours ago' +%FT%TZ)
+          since=$(date -u -d '24 hours ago' +%FT%TZ)
 
-          runs=$(gh run list -R "$REPO" -L 80 --json databaseId,workflowName,workflowDatabaseId,headBranch,status,conclusion,createdAt,displayTitle \
+          runs=$(gh run list -R "$REPO" -L 200 --json databaseId,workflowName,workflowDatabaseId,headBranch,status,conclusion,createdAt,displayTitle \
             -q "[.[]|select(.createdAt > \"$since\")]")
-          say "Runs in the last 6 hours: $(echo "$runs" | jq length)"
+          say "Runs in the last 24 hours: $(echo "$runs" | jq length)"
 
           # --- 1. runs that died for lack of a runner -------------------------------------------
           echo "$runs" | jq -c '.[]|select(.status=="completed" and (.conclusion=="cancelled" or .conclusion=="failure"))' |
