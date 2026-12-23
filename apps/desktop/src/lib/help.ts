@@ -56,7 +56,7 @@ export const HELP = {
     what: "Lets the Tailscale app reach Tailscale's relay and sign-in servers while the kill switch is blocking. Nothing else gets out.",
     why: "Tailscale connects straight to your other devices when it can. When it can't (strict routers, mobile data), it goes through Tailscale's relays, and the kill switch blocks those. Then your NAS, Proxmox and other home devices stop answering.",
     example:
-      "You're away from home with the kill switch on and open your home NAS through Tailscale. With this on, it loads even when Tailscale has to use a relay.",
+      'You\'re away from home with the kill switch on and open your home NAS through Tailscale. With this on, it loads even when Tailscale has to use a relay. Home addresses on your "Skip the VPN" list work too: while Tailscale has a route to them, they go through Tailscale.',
     tradeoff:
       "Only Tailscale's published relay and sign-in addresses pass, and only on their web and STUN ports. Anything else sent to those servers outside the VPN would show your real IP address to Tailscale, which already knows it. VPNFlow downloads the relay list from Tailscale and refreshes it every few hours. While you are connected, VPNFlow also turns off Tailscale's \"Use Tailscale DNS\" option, because that would send every lookup outside the VPN and the kill switch would block them all. Tailnet names (like your-nas.your-tailnet.ts.net) still go to Tailscale; everything else uses the VPN's DNS. When you disconnect, Tailscale's DNS option is turned back on. On by default; without Tailscale it does nothing. Recommended: on.",
   },
@@ -134,7 +134,7 @@ export const HELP = {
     example:
       "Add 192.168.1.20 for a home server, or 192.168.1.0/24 for a whole home network. Those skip the VPN; everything else stays protected. Skipped traffic is not encrypted by VPNFlow.",
     tradeoff:
-      "Traffic to these addresses is not encrypted by the VPN. Your internet provider and the destination can see it, and it shows your real address. DNS lookups for skipped names may still go through the VPN. Only skip devices you trust, such as ones on your home network.",
+      "Traffic to these addresses is not encrypted by the VPN. Your internet provider and the destination can see it, and it shows your real address. DNS lookups for skipped names may still go through the VPN. Only skip devices you trust, such as ones on your home network. On a Mac, if Tailscale has a route to one of these addresses (you're away from home and a subnet router shares your home network), VPNFlow leaves that address to Tailscale, so it stays reachable and encrypted by Tailscale. It switches by itself within a few seconds when you turn Tailscale on or off.",
   },
   bypassSites: {
     title: "Skip the VPN for these sites",
