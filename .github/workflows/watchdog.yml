@@ -12,7 +12,7 @@ run-name: Watchdog${{ inputs.dry_run && ' (dry run)' || '' }}
 
 on:
   workflow_run:
-    workflows: [Release, Upstream prepare]
+    workflows: ["Desktop preview release (macOS + Windows)", Upstream prepare]
     types: [completed]
     branches: [main, "v*"]
   schedule:
