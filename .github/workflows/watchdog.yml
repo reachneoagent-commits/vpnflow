@@ -61,8 +61,10 @@ jobs:
 
           runs=$(gh run list -R "$REPO" -L 200 --json databaseId,workflowName,headBranch,status,conclusion,createdAt,displayTitle \
             -q "[.[]|select(.createdAt > \"$since\" and (.headBranch|startswith(\"dependabot/\")|not) and (.workflowName|test(\" in /\")|not))]")
-          newest_tag=$(gh release list -R "$REPO" -L 50 --exclude-drafts --json tagName -q '.[].tagName' | grep -E '^v[0-9]' | sort -V | tail -1)
-          say "Runs in the last 24 hours: $(echo "$runs" | jq length). Newest release: ${newest_tag:-none}"
+          # Published releases, and tags whose release is still being built.
+          newest_tag=$({ gh release list -R "$REPO" -L 50 --exclude-drafts --json tagName -q '.[].tagName'; echo "$runs" | jq -r '.[].headBranch'; } \
+            | grep -E '^v[0-9]' | sort -V | tail -1)
+          say "Runs in the last 24 hours: $(echo "$runs" | jq length). Newest release or release tag: ${newest_tag:-none}"
 
           # --- 1. runs that died for lack of a runner -------------------------------------------
           while read -r run; do
