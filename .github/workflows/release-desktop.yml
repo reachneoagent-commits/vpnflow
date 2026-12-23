@@ -54,12 +54,9 @@ jobs:
     needs: create-release
     strategy:
       matrix:
-        include:
-          - runner: macos-15-intel
-            target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    # Either Mac builds both targets. Re-runs alternate between the two pools: each can run dry.
+    runs-on: ${{ contains('246', github.run_attempt) && 'macos-15-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
