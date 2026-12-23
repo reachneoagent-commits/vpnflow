@@ -11,6 +11,7 @@
     {"repo": "owner/name", "follows": "branch", "branch": "main", "commit": "<sha>"}
     {"repo": "owner/name", "tag": "v1.2.3"}         # follows upstream's latest release
     "conflicts": "theirs" | "stop"                  # optional, default "stop"
+    "locks": "theirs" | "ours"                      # optional, whose lock files win a conflict
 
 With "theirs", a conflicted file takes upstream's version and `rebrand/apply.py` brands it again;
 use it only for thin rebrand forks. With "stop", prepare refuses and lists the conflicts, so a
@@ -41,6 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "rebrand" / "upstream.json"
 WORKFLOWS = ".github/"
 LIST_LIMIT = 40
+LOCKS = {"Cargo.lock", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml"}
 
 
 def git(*args: str, cwd: Path = ROOT, check: bool = True) -> str:
@@ -121,6 +123,13 @@ def merge(ref: str, cfg: dict, cwd: Path) -> tuple[list[str], list[str], bool]:
         else:
             git("rm", "-q", "-f", "--", p, cwd=cwd, check=False)
     conflicts = [p for p in conflicts if not p.startswith(WORKFLOWS)]
+    if cfg.get("conflicts", "stop") != "theirs":
+        # A lock file is generated: take one side whole, and the build updates it.
+        side = "--ours" if cfg.get("locks") == "ours" else "--theirs"
+        for p in [p for p in conflicts if Path(p).name in LOCKS]:
+            if subprocess.run(["git", "checkout", side, "--", p], cwd=cwd, capture_output=True).returncode == 0:
+                git("add", "--", p, cwd=cwd)
+                conflicts.remove(p)
     if conflicts and cfg.get("conflicts", "stop") == "theirs":
         for p in conflicts:
             if p == "README.md":

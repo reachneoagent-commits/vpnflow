@@ -52,7 +52,8 @@ jobs:
 
   build:
     needs: plan
-    runs-on: ${{ needs.plan.outputs.runner }}
+    # A re-run asks for an Intel Mac: GitHub is sometimes out of Apple silicon ones.
+    runs-on: ${{ github.run_attempt > 1 && startsWith(needs.plan.outputs.runner, 'macos') && 'macos-15-intel' || needs.plan.outputs.runner }}
     timeout-minutes: 350
     outputs:
       branch: ${{ steps.done.outputs.branch }}
@@ -76,6 +77,8 @@ jobs:
           if [ "$HAS_AI" = "true" ]; then KEEP="--keep"; fi
           python3 rebrand/upstream.py prepare $KEEP --body "$RUNNER_TEMP/pr.md" --github-output
       - name: Resolve conflicts
+        id: resolve
+        shell: bash
         if: steps.prep.outputs.needs_ai == 'true'
         env:
           FIXER: ${{ needs.plan.outputs.fixer }}
@@ -84,7 +87,15 @@ jobs:
           NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
         run: |
           bash rebrand/fixer.sh "" 400
-          python3 rebrand/upstream.py finish --body "$RUNNER_TEMP/pr.md"
+          python3 rebrand/upstream.py finish --body "$RUNNER_TEMP/pr.md" 2>&1 | tee "$RUNNER_TEMP/finish.log"
+      - name: Say which conflicts stopped it
+        if: ${{ failure() && steps.resolve.outcome == 'failure' }}
+        run: |
+          { echo "The update stopped at its merge conflicts: the AI did not finish them."; echo
+            git grep -l -E "^(<<<<<<<|>>>>>>>) " | head -20 | sed "s/.*/- \`&\`/" || true
+            echo; echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo; echo '<!--flowapps-failure {"tests": [], "built": false}-->'; } > "$RUNNER_TEMP/failure.md"
+          cat "$RUNNER_TEMP/failure.md"
       - name: Build and test
         if: steps.prep.outputs.branch != ''
         shell: bash
@@ -133,7 +144,7 @@ jobs:
           FIXER: ${{ needs.plan.outputs.fixer }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
+          NIM_MODEL: ""  # the larger built-in models
         run: |
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
           bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
@@ -155,7 +166,7 @@ jobs:
           FIXER: ${{ needs.plan.outputs.fixer }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.plan.outputs.fixer == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NIM_MODEL: ${{ inputs.models != 'default' && vars.NIM_MODEL || '' }}
+          NIM_MODEL: ""  # the larger built-in models
         run: |
           grep -E -B5 -A25 'FAILED|panicked|^error' "$RUNNER_TEMP/build.log" | head -600 > .git/build.log || tail -400 "$RUNNER_TEMP/build.log" > .git/build.log
           bash rebrand/fixer.sh "The merge is committed. The build or tests failed; the failures are in .git/build.log. Fix every one." 200
@@ -190,7 +201,7 @@ jobs:
         if: env.BROKEN == 'true' && steps.guard.outcome != 'success'
         run: python3 rebrand/upstream.py failure --log "$RUNNER_TEMP/build.log" --out "$RUNNER_TEMP/failure.md" --run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@v4
-        if: env.BROKEN == 'true'
+        if: ${{ always() && (env.BROKEN == 'true' || steps.resolve.outcome == 'failure') }}
         with:
           name: failure
           path: ${{ runner.temp }}/failure.md
@@ -201,7 +212,7 @@ jobs:
           exit 1
       - name: Pack the branch
         id: done
-        if: ${{ !cancelled() && steps.prep.outputs.branch != '' }}
+        if: ${{ !cancelled() && steps.prep.outputs.branch != '' && steps.resolve.outcome != 'failure' }}
         env:
           BRANCH: ${{ steps.prep.outputs.branch }}
           BASE: ${{ github.event.repository.default_branch }}
@@ -211,7 +222,7 @@ jobs:
           cp "$RUNNER_TEMP/pr.md" pr.md
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.prep.outputs.branch != '' }}
+        if: ${{ !cancelled() && steps.prep.outputs.branch != '' && steps.resolve.outcome != 'failure' }}
         with:
           name: sync
           path: |
