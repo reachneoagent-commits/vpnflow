@@ -43,6 +43,7 @@ CONFIG = ROOT / "rebrand" / "upstream.json"
 WORKFLOWS = ".github/"
 LIST_LIMIT = 40
 LOCKS = {"Cargo.lock", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml"}
+PICTURES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".svg"}
 
 
 def git(*args: str, cwd: Path = ROOT, check: bool = True) -> str:
@@ -130,6 +131,12 @@ def merge(ref: str, cfg: dict, cwd: Path) -> tuple[list[str], list[str], bool]:
             if subprocess.run(["git", "checkout", side, "--", p], cwd=cwd, capture_output=True).returncode == 0:
                 git("add", "--", p, cwd=cwd)
                 conflicts.remove(p)
+    # A picture we removed and upstream redrew: it stays removed. No judgement needed.
+    for p in [p for p in conflicts if Path(p).suffix.lower() in PICTURES]:
+        stages = {line.split()[2] for line in git("ls-files", "-u", "--", p, cwd=cwd).splitlines()}
+        if stages == {"1", "3"}:
+            git("rm", "-q", "-f", "--", p, cwd=cwd)
+            conflicts.remove(p)
     if conflicts and cfg.get("conflicts", "stop") == "theirs":
         for p in conflicts:
             if p == "README.md":
