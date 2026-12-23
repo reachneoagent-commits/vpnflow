@@ -1,14 +1,20 @@
 name: Watchdog
 run-name: Watchdog${{ inputs.dry_run && ' (dry run)' || '' }}
 
-# Runs on GitHub's servers every 30 minutes, so it works with every computer switched off.
+# Runs on GitHub's servers, so it works with every computer switched off. It starts as soon as a
+# release or an update ends; the schedule is only a backstop (GitHub often runs it hours late).
 # 1. A build or release that died because GitHub had no runner, or lost the runner, is re-run
-#    (failed parts only, at most 3 attempts per run).
+#    (failed parts only, at most 6 attempts per run). From the second attempt on, those workflows
+#    ask for an Intel Mac, a separate pool from the Apple silicon ones.
 # 2. An update that stopped on a real failure gets one more try with NVIDIA's default (larger)
 #    models, ignoring the NIM_MODEL setting. After that the usual issue stays open for a human.
-# It never changes code and never publishes anything the original run would not have.
+# It never changes code. It never re-runs a release that a newer one has replaced.
 
 on:
+  workflow_run:
+    workflows: [Release, Upstream prepare]
+    types: [completed]
+    branches: [main, "v*"]
   schedule:
     - cron: "7,37 * * * *"
   workflow_dispatch:
@@ -21,7 +27,7 @@ on:
 permissions:
   contents: read
   actions: write
-  issues: read
+  issues: write
 
 concurrency:
   group: watchdog
@@ -29,6 +35,7 @@ concurrency:
 
 jobs:
   watch:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -39,35 +46,53 @@ jobs:
           DRY: ${{ inputs.dry_run }}
         run: |
           set -u
+          MAX=6
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
           do_it() { if [ "$DRY" = "true" ]; then say "  (dry run) would: $*"; else "$@"; fi; }
-          INFRA='not acquired|lost communication|received a shutdown|capacity constraints|runner.*(offline|unavailable)|hosted runner'
+          INFRA='not acquired|lost communication|received a shutdown|runner.*(offline|unavailable)'
           since=$(date -u -d '24 hours ago' +%FT%TZ)
 
-          runs=$(gh run list -R "$REPO" -L 200 --json databaseId,workflowName,workflowDatabaseId,headBranch,status,conclusion,createdAt,displayTitle \
-            -q "[.[]|select(.createdAt > \"$since\")]")
-          say "Runs in the last 24 hours: $(echo "$runs" | jq length)"
+          no_runner() {
+            for job in $(gh api "repos/$REPO/actions/runs/$1/jobs?per_page=100" -q '.jobs[]|select(.conclusion=="cancelled" or .conclusion=="failure")|.id'); do
+              if gh api "repos/$REPO/check-runs/$job/annotations" -q '.[].message' 2>/dev/null | grep -qiE "$INFRA"; then return 0; fi
+            done
+            return 1
+          }
+
+          runs=$(gh run list -R "$REPO" -L 200 --json databaseId,workflowName,headBranch,status,conclusion,createdAt,displayTitle \
+            -q "[.[]|select(.createdAt > \"$since\" and (.headBranch|startswith(\"dependabot/\")|not) and (.workflowName|test(\" in /\")|not))]")
+          newest_tag=$(gh release list -R "$REPO" -L 50 --exclude-drafts --json tagName -q '.[].tagName' | grep -E '^v[0-9]' | sort -V | tail -1)
+          say "Runs in the last 24 hours: $(echo "$runs" | jq length). Newest release: ${newest_tag:-none}"
 
           # --- 1. runs that died for lack of a runner -------------------------------------------
-          echo "$runs" | jq -c '.[]|select(.status=="completed" and (.conclusion=="cancelled" or .conclusion=="failure"))' |
           while read -r run; do
             id=$(echo "$run" | jq -r .databaseId); wf=$(echo "$run" | jq -r .workflowName)
             branch=$(echo "$run" | jq -r .headBranch); created=$(echo "$run" | jq -r .createdAt)
-            attempt=$(gh api "repos/$REPO/actions/runs/$id" -q .run_attempt)
-            [ "$attempt" -ge 3 ] && continue
             # a newer run of the same workflow and branch that is going or succeeded makes this one moot
             newer=$(echo "$runs" | jq --arg wf "$wf" --arg b "$branch" --arg c "$created" \
               '[.[]|select(.workflowName==$wf and .headBranch==$b and .createdAt>$c and (.status!="completed" or .conclusion=="success"))]|length')
             [ "$newer" -gt 0 ] && continue
-            infra=no
-            for job in $(gh api "repos/$REPO/actions/runs/$id/jobs" -q '.jobs[]|select(.conclusion=="cancelled" or .conclusion=="failure")|.id'); do
-              if gh api "repos/$REPO/check-runs/$job/annotations" -q '.[].message' 2>/dev/null | grep -qiE "$INFRA"; then infra=yes; fi
-            done
-            if [ "$infra" = yes ]; then
-              say "- $wf run $id ($branch): no runner (attempt $attempt). Re-running the failed jobs."
-              do_it gh run rerun "$id" -R "$REPO" --failed
+            # a release tag that a newer release has replaced must not be published after it
+            case "$branch" in
+              v[0-9]*)
+                if [ -n "$newest_tag" ] && [ "$(printf '%s\n%s\n' "$branch" "$newest_tag" | sort -V | tail -1)" != "$branch" ]; then
+                  say "- $wf run $id ($branch): replaced by $newest_tag. Leaving it."; continue
+                fi ;;
+            esac
+            no_runner "$id" || continue
+            attempt=$(gh api "repos/$REPO/actions/runs/$id" -q .run_attempt)
+            if [ "$attempt" -ge "$MAX" ]; then
+              say "- $wf run $id ($branch): no runner after $attempt attempts. Giving up."
+              title="Watchdog gave up: $wf ($branch)"
+              open=$(gh issue list -R "$REPO" -s open -L 100 --json title -q '.[].title' | grep -cFx "$title" || true)
+              if [ "$open" -eq 0 ]; then
+                do_it gh issue create -R "$REPO" --title "$title" --body "GitHub had no runner for this run in $attempt attempts: https://github.com/$REPO/actions/runs/$id"
+              fi
+              continue
             fi
-          done
+            say "- $wf run $id ($branch): no runner (attempt $attempt). Re-running the failed jobs."
+            do_it gh run rerun "$id" -R "$REPO" --failed
+          done < <(echo "$runs" | jq -c '.[]|select(.status=="completed" and (.conclusion=="cancelled" or .conclusion=="failure"))')
 
           # --- 2. an update that stopped for real: one more try with the default models ---------
           open=$(gh issue list -R "$REPO" -l upstream-failure -s open --json number -q length 2>/dev/null || echo 0)
@@ -75,17 +100,11 @@ jobs:
           if [ "$open" -gt 0 ] && [ -n "$last" ]; then
             title=$(echo "$last" | jq -r .displayTitle); st=$(echo "$last" | jq -r '.status+" "+.conclusion'); id=$(echo "$last" | jq -r .databaseId)
             case "$title" in
-              *"default models"*) say "- The last update (run $id) already used the default models. Leaving the issue for a human." ;;
+              *"default models"*|*claude*) say "- The last update (run $id) already used the stronger models. Leaving the issue for a human." ;;
               *)
-                if [ "$st" = "completed failure" ]; then
-                  noRunner=yes
-                  for job in $(gh api "repos/$REPO/actions/runs/$id/jobs" -q '.jobs[]|select(.conclusion=="failure" or .conclusion=="cancelled")|.id'); do
-                    gh api "repos/$REPO/check-runs/$job/annotations" -q '.[].message' 2>/dev/null | grep -qiE "$INFRA" && noRunner=no
-                  done
-                  if [ "$noRunner" = yes ]; then
-                    say "- Update run $id stopped for real. Trying once more with NVIDIA's default models."
-                    do_it gh workflow run upstream-prepare.yml -R "$REPO" -f fixer=nvidia -f models=default
-                  fi
+                if [ "$st" = "completed failure" ] && ! no_runner "$id"; then
+                  say "- Update run $id stopped for real. Trying once more with NVIDIA's default models."
+                  do_it gh workflow run upstream-prepare.yml -R "$REPO" -f fixer=nvidia -f models=default
                 fi ;;
             esac
           fi
