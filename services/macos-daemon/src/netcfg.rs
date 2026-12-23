@@ -158,6 +158,74 @@ pub enum Gateway {
     Interface(String),
 }
 
+/// One line of `netstat -rn`: where a network goes, and over what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteEntry {
+    pub net: IpNet,
+    pub iface: String,
+    /// The network is attached to the interface itself, not behind a gateway.
+    pub direct: bool,
+}
+
+/// `netstat` shortens IPv4 networks: `192.168.20`, `100.64/10`, `10`.
+/// Without a prefix it means the classful one, or a host for a full address.
+fn parse_netstat_dest(dest: &str) -> Option<IpNet> {
+    if dest.contains(':') {
+        return match dest.split_once('/') {
+            Some(_) => dest.parse().ok(),
+            None => dest.parse::<IpAddr>().ok().map(IpNet::from),
+        };
+    }
+    let (addr, prefix) = match dest.split_once('/') {
+        Some((a, p)) => (a, Some(p.parse::<u8>().ok()?)),
+        None => (dest, None),
+    };
+    let mut octets = [0u8; 4];
+    let mut n = 0;
+    for part in addr.split('.') {
+        *octets.get_mut(n)? = part.parse().ok()?;
+        n += 1;
+    }
+    let prefix = prefix.unwrap_or(match (n, octets[0]) {
+        (4, _) => 32,
+        (_, 0..=127) => 8,
+        (_, 128..=191) => 16,
+        _ => 24,
+    });
+    IpNet::new(IpAddr::from(octets), prefix).ok()
+}
+
+/// Networks from `netstat -rn`. Left out: default and other very wide routes,
+/// routes only used by sockets bound to an interface (`I`), entries cloned
+/// from another route (`W`), and rejected ones (`R`, `B`).
+pub fn parse_route_table(out: &str) -> Vec<RouteEntry> {
+    out.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (dest, gw, flags, iface) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            if !flags.starts_with('U') || flags.contains(['I', 'W', 'R', 'B']) {
+                return None;
+            }
+            let net = parse_netstat_dest(dest).filter(|n| n.prefix_len() >= 8)?;
+            Some(RouteEntry {
+                net,
+                iface: iface.to_owned(),
+                direct: gw.starts_with("link#"),
+            })
+        })
+        .collect()
+}
+
+/// Whether another VPN (Tailscale with a subnet route to your home network)
+/// already carries `net`. Sending it to the local router instead would cut
+/// that network off, so a bypass entry must then leave it alone. A network
+/// this computer is directly attached to still counts as local.
+pub fn carried_by_other_vpn(net: &IpNet, table: &[RouteEntry], tunnel_if: &str) -> bool {
+    let covering = || table.iter().filter(|r| r.net.contains(net));
+    covering().any(|r| r.iface.starts_with("utun") && r.iface != tunnel_if)
+        && !covering().any(|r| r.direct && !r.iface.starts_with("utun"))
+}
+
 /// Parse `route -n get default` (or `-inet6`).
 pub fn parse_default_gateway(out: &str) -> Option<Gateway> {
     let mut gw = None;
@@ -258,6 +326,67 @@ mod tests {
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
+    }
+
+    const AWAY: &str = "Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+0/1                utun7              UScg                utun7
+default            192.168.4.1        UGScg                 en0
+default            link#29            UCSIg              utun10
+100.64/10          link#29            UCS                utun10
+192.168.4/22       link#14            UCS                   en0      !
+192.168.20         link#29            UCS                utun10
+192.168.20.5/32    192.168.4.1        UGSc                  en0
+192.168.20.5       link#29            UHWIig             utun10
+";
+
+    #[test]
+    fn reads_shortened_netstat_networks() {
+        let t = parse_route_table(AWAY);
+        let nets: Vec<String> = t.iter().map(|r| r.net.to_string()).collect();
+        assert_eq!(
+            nets,
+            [
+                "100.64.0.0/10",
+                "192.168.4.0/22",
+                "192.168.20.0/24",
+                "192.168.20.5/32"
+            ]
+        );
+        assert_eq!(parse_netstat_dest("10"), Some(net("10.0.0.0/8")));
+        assert_eq!(parse_netstat_dest("172.16/12"), Some(net("172.16.0.0/12")));
+        assert_eq!(parse_netstat_dest("fd00:1::/64"), Some(net("fd00:1::/64")));
+        assert_eq!(parse_netstat_dest("default"), None);
+        assert_eq!(parse_netstat_dest("1.2.3.4.5"), None);
+    }
+
+    #[test]
+    fn home_addresses_stay_with_tailscale_when_away() {
+        let t = parse_route_table(AWAY);
+        // Even while our own pinned route for it is still in the table.
+        assert!(carried_by_other_vpn(&net("192.168.20.5/32"), &t, "utun7"));
+        assert!(carried_by_other_vpn(&net("192.168.20.0/24"), &t, "utun7"));
+        // Not covered by Tailscale, or wider than what it covers.
+        assert!(!carried_by_other_vpn(
+            &net("192.168.100.100/32"),
+            &t,
+            "utun7"
+        ));
+        assert!(!carried_by_other_vpn(&net("192.168.0.0/16"), &t, "utun7"));
+        // Our own tunnel is not "another VPN".
+        assert!(!carried_by_other_vpn(&net("192.168.20.5/32"), &t, "utun10"));
+    }
+
+    #[test]
+    fn bypass_stays_local_at_home_or_without_tailscale() {
+        let home = "192.168.20 link#14 UCS en0 !\n192.168.20 link#29 UCS utun10\n";
+        let t = parse_route_table(home);
+        assert!(!carried_by_other_vpn(&net("192.168.20.5/32"), &t, "utun7"));
+        let off = "0/1 utun7 UScg utun7\n192.168.4/22 link#14 UCS en0 !\n";
+        let t = parse_route_table(off);
+        assert!(!carried_by_other_vpn(&net("192.168.20.5/32"), &t, "utun7"));
     }
 
     #[test]

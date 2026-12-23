@@ -30,6 +30,7 @@ const IFCONFIG: &str = "/sbin/ifconfig";
 const ROUTE: &str = "/sbin/route";
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const PFCTL: &str = "/sbin/pfctl";
+const NETSTAT: &str = "/usr/sbin/netstat";
 const NAME_FILE: &str = "/var/run/vpnflow-tun.name";
 const DNS_BACKUP: &str = "dns-backup.json";
 /// Safe on IPv4 and IPv6 servers and on home connections that add their own
@@ -41,6 +42,9 @@ struct Active {
     iface: String,
     child: Child,
     host_routes: Vec<IpAddr>,
+    /// Bypass list this tunnel started with.
+    bypass: Vec<ipnet::IpNet>,
+    /// The part of it we currently route via the pre-VPN gateway.
     bypass_routes: Vec<ipnet::IpNet>,
     /// Physical interface we gave a scoped IPv4 default route.
     scoped_default: Option<String>,
@@ -79,6 +83,50 @@ async fn add_site_route(ip: IpAddr, gw4: &Option<Gateway>, gw6: &Option<Gateway>
         None => netcfg::route_add_reject(ip),
     };
     run(ROUTE, &args).await.is_ok()
+}
+
+/// Networks in the routing table for one address family.
+async fn route_table(v6: bool) -> Result<Vec<netcfg::RouteEntry>> {
+    let fam = if v6 { "inet6" } else { "inet" };
+    let args = ["-rn".to_owned(), "-f".into(), fam.into()];
+    Ok(netcfg::parse_route_table(&run(NETSTAT, &args).await?))
+}
+
+/// Route the bypass list via the pre-VPN gateway, except what another VPN
+/// (Tailscale's route to your home network) carries: that is left to it.
+/// Safe to call again whenever routes may have changed.
+async fn sync_bypass(a: &mut Active) {
+    for v6 in [false, true] {
+        let Some(gw) = (if v6 { &a.gw6 } else { &a.gw4 }) else {
+            continue;
+        };
+        if !a.bypass.iter().any(|n| n.addr().is_ipv6() == v6) {
+            continue;
+        }
+        let table = match route_table(v6).await {
+            Ok(t) => t,
+            Err(e) => {
+                // Without a table, treat every entry as local.
+                tracing::warn!("could not read the routing table: {e}");
+                Vec::new()
+            }
+        };
+        for net in a.bypass.iter().filter(|n| n.addr().is_ipv6() == v6) {
+            let pinned = a.bypass_routes.contains(net);
+            let other = netcfg::carried_by_other_vpn(net, &table, &a.iface);
+            if other && pinned {
+                if run(ROUTE, &netcfg::route_delete_net(net)).await.is_ok() {
+                    a.bypass_routes.retain(|n| n != net);
+                    tracing::info!("another VPN carries a bypass network; leaving it to that VPN");
+                }
+            } else if !other
+                && !pinned
+                && run(ROUTE, &netcfg::route_add_bypass(net, gw)).await.is_ok()
+            {
+                a.bypass_routes.push(*net);
+            }
+        }
+    }
 }
 
 pub struct TunnelManager {
@@ -335,6 +383,15 @@ impl TunnelManager {
         Ok(())
     }
 
+    /// Hand home addresses to Tailscale, or take them back, after it was
+    /// turned on or off while connected. Called on a timer by the daemon.
+    pub async fn refresh_bypass(&self) {
+        let mut st = self.state.lock().await;
+        if let Some(a) = st.active.as_mut().filter(|a| !a.iface.is_empty()) {
+            sync_bypass(a).await;
+        }
+    }
+
     /// Replace the Tailscale relay list. Unlike the bypass list this only adds
     /// pf passes (Tailscale binds its own sockets to the physical interface,
     /// so no routes are needed), and a live kill switch is updated at once.
@@ -503,6 +560,7 @@ impl TunnelManager {
             iface: String::new(),
             child,
             host_routes: Vec::new(),
+            bypass: st.bypass.clone(),
             bypass_routes: Vec::new(),
             scoped_default: None,
             gw4: gw4.clone(),
@@ -556,15 +614,8 @@ impl TunnelManager {
         }
         // Bypass networks go via the pre-VPN gateway; their longer prefix wins
         // over the tunnel's split default routes.
-        let bypass = st.bypass.clone();
-        for net in &bypass {
-            let gw = if net.addr().is_ipv4() { &gw4 } else { &gw6 };
-            let Some(gw) = gw else { continue };
-            if run(ROUTE, &netcfg::route_add_bypass(net, gw)).await.is_ok()
-                && let Some(a) = st.active.as_mut()
-            {
-                a.bypass_routes.push(*net);
-            }
+        if let Some(a) = st.active.as_mut() {
+            sync_bypass(a).await;
         }
         // Websites the user chose to skip, if the app already sent them.
         let sites = st.sites.clone();

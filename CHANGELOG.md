@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Mac: home addresses on the "Skip the VPN" list work through Tailscale while
+  the VPN is connected. They used to be sent to the router of the network you
+  are on, which away from home cut off your NAS and other home devices even
+  with "Let Tailscale through" on. The daemon now leaves an address to
+  Tailscale while Tailscale has a route to it, and checks again every 5
+  seconds. At home, or without Tailscale, nothing changes.
 - "Skip the VPN for these sites" checks the name as you type: a red message
   under the box says what to fix (missing .com ending, spaces, an email or a
   number address, already listed), and a valid entry shows the name it will

@@ -52,11 +52,24 @@ async fn main() {
     let stop = CancellationToken::new();
     let run = tokio::spawn(server.run(Arc::clone(&daemon), stop.clone()));
 
+    let refresh = tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                daemon.tunnel().refresh_bypass().await;
+            }
+        }
+    });
+
     let mut term = signal(SignalKind::terminate()).expect("signal handler");
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+    refresh.abort();
     stop.cancel();
     let _ = run.await;
     daemon.tunnel().shutdown().await; // the kill switch deliberately stays
